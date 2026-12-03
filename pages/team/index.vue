@@ -2,7 +2,10 @@
 import { VueDraggable } from 'vue-draggable-plus'
 import { TEAM_SIZE } from '@/utils/constants'
 import { fetchPokemonIndex, fetchPokemonDetail } from '@/services/pokeapi'
-import type { TeamMember, PokemonDetail } from '@/types'
+import { createTeam, updateTeam } from '@/services/teams'
+import { useAuthStore } from '@/stores/auth'
+import { useLoginDialogStore } from '@/stores/loginDialog'
+import type { TeamMember, PokemonDetail, TeamRequest } from '@/types'
 
 definePageMeta({ layout: 'base-layout' })
 
@@ -61,6 +64,75 @@ const removeMember = (memberUid: number) => {
 
 // ---- defensive weakness analysis ----
 const warnings = computed(() => analyzeTeamWeaknesses(team.value))
+
+// ---- saving: anyone can build a team, but saving needs an account ----
+const auth = useAuthStore()
+const loginDialog = useLoginDialogStore()
+const toast = useToast()
+
+const SAVE_FAILED = 'Could not save your team. Please try again.'
+const teamName = ref('')
+const saving = ref(false)
+const saveError = ref<string | null>(null)
+
+// the backend copy: its id, the account that owns it, and the payload last sent
+const saved = ref<{ id: number; owner: string; snapshot: string } | null>(null)
+
+const payload = computed<TeamRequest>(() => ({
+  name: teamName.value.trim(),
+  pokemonIds: team.value.map(m => m.id),
+  groupIds: [], // groups come in a later round
+}))
+const snapshot = computed(() => JSON.stringify(payload.value))
+
+// logged out, or logged in as someone else → this team counts as not saved yet
+const savedCopy = computed(() => (saved.value?.owner === auth.userName ? saved.value : null))
+const isDirty = computed(() => snapshot.value !== savedCopy.value?.snapshot)
+const canSave = computed(() => team.value.length > 0 && payload.value.name !== '' && isDirty.value && !saving.value)
+const saveStatus = computed(() => (savedCopy.value ? (isDirty.value ? 'Unsaved changes' : 'Saved') : null))
+
+// first save creates the team, later saves replace the same one
+const persist = async () => {
+  const body = payload.value
+  const sent = snapshot.value
+  const id = savedCopy.value?.id
+  const result = id === undefined ? await createTeam(body) : await updateTeam(id, body)
+  saved.value = { id: result.id, owner: auth.userName ?? '', snapshot: sent }
+  toast.add({ title: 'Team saved', icon: 'i-mingcute:check-circle-line', color: 'success' })
+}
+
+const save = async () => {
+  if (!canSave.value) return
+  saveError.value = null
+  await auth.initSession() // let the page-load login check finish before trusting isLoggedIn
+  const preview = { name: payload.value.name, members: team.value.map(({ id, name }) => ({ id, name })) }
+  if (!auth.isLoggedIn && !(await loginDialog.request('save', preview))) return
+
+  saving.value = true
+  try {
+    await persist()
+  } catch (err) {
+    const status = apiStatus(err)
+    if (status === 401 && (await loginDialog.request('save', preview))) {
+      // the session expired and couldn't be renewed: retry once after logging back in
+      await persist().catch((e) => { saveError.value = apiErrorMessage(e, SAVE_FAILED) })
+    } else if (status === 404) {
+      saved.value = null
+      saveError.value = 'This team no longer exists. Save again to create it as a new team.'
+    } else if (status !== 401) {
+      saveError.value = apiErrorMessage(err, SAVE_FAILED)
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+// warn before leaving a team that hasn't been saved (logging out alone doesn't count as a change)
+const hasUnsaved = computed(() => team.value.length > 0 && snapshot.value !== saved.value?.snapshot)
+const warnOnUnload = (e: BeforeUnloadEvent) => { if (hasUnsaved.value) e.preventDefault() }
+onBeforeRouteLeave(() => !hasUnsaved.value || window.confirm('Your team has unsaved changes. Leave this page?'))
+onMounted(() => window.addEventListener('beforeunload', warnOnUnload))
+onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnUnload))
 </script>
 
 <template>
@@ -122,6 +194,28 @@ const warnings = computed(() => analyzeTeamWeaknesses(team.value))
           <div class="flex items-center justify-between mb-3.5">
             <h2 class="m-0 text-[18px] font-bold text-[#15171c]">My Team <span class="text-[#9aa3b0] font-semibold text-[14px]">· drag to reorder</span></h2>
             <span class="font-bold text-[#024ad8] text-[15px]">{{ teamLabel }}</span>
+          </div>
+
+          <!-- save bar: guests get the login dialog first -->
+          <div class="bg-white rounded-2xl p-4 mb-3.5 shadow-[0_2px_8px_rgba(26,26,26,0.08)]">
+            <div class="flex flex-wrap items-end gap-3">
+              <UFormField label="Team name" class="flex-1 min-w-[220px]">
+                <UInput v-model="teamName" placeholder="Name your team" :maxlength="30" size="lg" class="w-full" />
+              </UFormField>
+              <UButton label="Save team" icon="i-mingcute:save-2-line" size="lg" :loading="saving" :disabled="!canSave" @click="save" />
+            </div>
+            <p v-if="saveError" class="mt-2 text-[13px] text-[#b42828]">{{ saveError }}</p>
+            <p
+              v-else-if="saveStatus"
+              class="mt-2 flex items-center gap-1.5 text-[13px]"
+              :class="saveStatus === 'Saved' ? 'text-[#1f7a45]' : 'text-[#8a5a00]'"
+            >
+              <UIcon :name="saveStatus === 'Saved' ? 'i-mingcute:check-circle-line' : 'i-mingcute:edit-2-line'" class="size-4" />{{ saveStatus }}
+            </p>
+            <!-- login state is browser-only, so the guest hint waits until after hydration -->
+            <ClientOnly v-else>
+              <p v-if="auth.ready && !auth.isLoggedIn" class="mt-2 text-[13px] text-[#5b6471]">You'll be asked to log in when you save.</p>
+            </ClientOnly>
           </div>
 
           <div class="flex flex-col gap-2.5">

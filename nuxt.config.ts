@@ -3,7 +3,15 @@ export default defineNuxtConfig({
   compatibilityDate: '2024-11-01',
   devtools: { enabled: true },
   css: ['~/assets/css/main.css'],
-  modules: ['@nuxt/ui'],
+  modules: ['@nuxt/ui', '@pinia/nuxt'],
+  // keep @nuxt/icon's endpoint out of /api, which belongs to the backend
+  icon: { localApiEndpoint: '/_nuxt_icon' },
+  // dev only: forward /api to the local backend (production uses Vercel rewrites)
+  nitro: {
+    devProxy: {
+      '/api': { target: 'http://localhost:5005/api', changeOrigin: true }
+    }
+  },
   app: {
     head: {
       title: 'Pokémon Dictionary',

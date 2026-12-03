@@ -43,7 +43,7 @@ const rows = computed(() => {
           >
           <div class="absolute inset-x-0 bottom-0 h-1" :style="{ background: version.color }" />
           <UButton
-            icon="i-heroicons-x-mark"
+            icon="i-mingcute:close-line"
             color="neutral"
             variant="ghost"
             aria-label="Close"

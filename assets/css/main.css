@@ -10,6 +10,31 @@
   --breakpoint-xxl: 1920px;
 }
 
+/* Brand blue scale (500 = #024ad8); app.config.ts makes it the @nuxt/ui primary color */
+@theme static {
+  --color-brand-50: #eef4ff;
+  --color-brand-100: #dbe7fe;
+  --color-brand-200: #c9e0fc;
+  --color-brand-300: #8db4fb;
+  --color-brand-400: #296ef9;
+  --color-brand-500: #024ad8;
+  --color-brand-600: #023db5;
+  --color-brand-700: #063294;
+  --color-brand-800: #0b2b78;
+  --color-brand-900: #0e2560;
+  --color-brand-950: #0a173b;
+}
+
+/* Tailwind 4 resets buttons to the default cursor; give every clickable control a pointer */
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not([data-disabled]),
+  [role="menuitem"]:not([data-disabled]) {
+    cursor: pointer;
+  }
+}
+
 .custom-scroll {
   scrollbar-width: thin;
   scrollbar-color: #dee2e6 #f1f3f5;

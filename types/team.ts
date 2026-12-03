@@ -24,3 +24,20 @@ export interface PokemonIndexEntry {
 
 // A Pokémon's display-ready detail — a team member minus the team-only uid
 export type PokemonDetail = Omit<TeamMember, 'uid'>
+
+// A team saved on the backend (same shape as the API's TeamDto)
+export interface SavedTeam {
+  id: number
+  name: string
+  pokemonIds: number[]
+  groupIds: number[]
+  createdAt: string
+  updatedAt: string
+}
+
+// Body for creating a team or replacing a saved one
+export interface TeamRequest {
+  name: string
+  pokemonIds: number[]
+  groupIds: number[]
+}

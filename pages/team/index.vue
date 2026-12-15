@@ -2,16 +2,21 @@
 import { VueDraggable } from 'vue-draggable-plus'
 import { TEAM_SIZE } from '@/utils/constants'
 import { fetchPokemonIndex, fetchPokemonDetail } from '@/services/pokeapi'
-import { createTeam, updateTeam } from '@/services/teams'
+import { createTeam, deleteTeam, fetchTeams, updateTeam } from '@/services/teams'
 import { useAuthStore } from '@/stores/auth'
 import { useLoginDialogStore } from '@/stores/loginDialog'
-import type { TeamMember, PokemonDetail, TeamRequest } from '@/types'
+import type { TeamMember, PokemonDetail, SavedTeam, TeamRequest } from '@/types'
 
 definePageMeta({ layout: 'base-layout' })
 
 // ---- search source: the full name/id list, fetched once (memoized in the service) ----
 const pokemonList = ref<{ name: string; id: number }[]>([])
 const query = ref('')
+const leftTab = ref<'search' | 'teams'>('search')
+const leftTabs = [{ value: 'search', label: 'Search Pokémon' }, { value: 'teams', label: 'My teams' }] as const
+
+const namesById = computed(() => new Map(pokemonList.value.map(p => [p.id, p.name])))
+const nameOf = (id: number) => namesById.value.get(id) ?? `#${id}`
 
 onMounted(async () => {
   try { pokemonList.value = await fetchPokemonIndex() }
@@ -78,11 +83,13 @@ const saveError = ref<string | null>(null)
 // the backend copy: its id, the account that owns it, and the payload last sent
 const saved = ref<{ id: number; owner: string; snapshot: string } | null>(null)
 
-const payload = computed<TeamRequest>(() => ({
-  name: teamName.value.trim(),
-  pokemonIds: team.value.map(m => m.id),
+// one builder for the body, so a loaded team's snapshot matches what saving would send
+const toRequest = (name: string, pokemonIds: number[]): TeamRequest => ({
+  name: name.trim(),
+  pokemonIds,
   groupIds: [], // groups come in a later round
-}))
+})
+const payload = computed(() => toRequest(teamName.value, team.value.map(m => m.id)))
 const snapshot = computed(() => JSON.stringify(payload.value))
 
 // logged out, or logged in as someone else → this team counts as not saved yet
@@ -98,6 +105,7 @@ const persist = async () => {
   const id = savedCopy.value?.id
   const result = id === undefined ? await createTeam(body) : await updateTeam(id, body)
   saved.value = { id: result.id, owner: auth.userName ?? '', snapshot: sent }
+  savedTeams.value = [result, ...savedTeams.value.filter(t => t.id !== result.id)]
   toast.add({ title: 'Team saved', icon: 'i-mingcute:check-circle-line', color: 'success' })
 }
 
@@ -129,6 +137,100 @@ const save = async () => {
 
 // warn before leaving a team that hasn't been saved (logging out alone doesn't count as a change)
 const hasUnsaved = computed(() => team.value.length > 0 && snapshot.value !== saved.value?.snapshot)
+
+// ---- my teams: list, load into the builder, delete ----
+const savedTeams = ref<SavedTeam[]>([])
+const teamsLoading = ref(false)
+const teamsFailed = ref(false)
+
+const loadTeams = async () => {
+  teamsLoading.value = true
+  teamsFailed.value = false
+  try {
+    savedTeams.value = await fetchTeams()
+  } catch (e) {
+    console.error(e)
+    teamsFailed.value = true
+  } finally {
+    teamsLoading.value = false
+  }
+}
+
+// fetch after the page-load login check or a fresh login; drop the list on logout
+watch(() => auth.ready && auth.isLoggedIn, (loggedIn) => {
+  if (loggedIn) void loadTeams()
+  else savedTeams.value = []
+}, { immediate: true })
+
+// one shared yes/no dialog for discarding changes and deleting
+interface ConfirmBox { title: string; description: string; confirmLabel: string; color: 'primary' | 'error'; run: () => void }
+const confirmOpen = ref(false)
+const confirmBox = ref<ConfirmBox>({ title: '', description: '', confirmLabel: '', color: 'primary', run: () => {} })
+const ask = (box: ConfirmBox) => {
+  confirmBox.value = box
+  confirmOpen.value = true
+}
+
+const guardUnsaved = (verb: string, run: () => void) => {
+  if (!hasUnsaved.value) return run()
+  ask({
+    title: 'Discard unsaved changes?',
+    description: `Your current team has unsaved changes. If you ${verb}, they will be lost.`,
+    confirmLabel: 'Discard and continue',
+    color: 'primary',
+    run,
+  })
+}
+
+const applyTeam = async (t: SavedTeam) => {
+  try {
+    const members = await Promise.all(t.pokemonIds.map(id => fetchPokemonDetail(id)))
+    team.value = members.map(d => ({ uid: uid++, ...d }))
+    teamName.value = t.name
+    saved.value = { id: t.id, owner: auth.userName ?? '', snapshot: JSON.stringify(toRequest(t.name, t.pokemonIds)) }
+    saveError.value = null
+  } catch (e) {
+    console.error(e)
+    toast.add({ title: 'Could not load this team', color: 'error', icon: 'i-mingcute:warning-line' })
+  }
+}
+
+const clearTeam = () => {
+  team.value = []
+  teamName.value = ''
+  saved.value = null
+  saveError.value = null
+}
+
+const selectTeam = (t: SavedTeam) => {
+  if (t.id === savedCopy.value?.id) return // already in the builder
+  guardUnsaved(`load ${t.name}`, () => { void applyTeam(t) })
+}
+
+const newTeam = () => guardUnsaved('start a new team', clearTeam)
+
+// a team already gone on the server (404) still counts as deleted
+const removeTeam = async (t: SavedTeam) => {
+  try {
+    await deleteTeam(t.id)
+  } catch (err) {
+    if (apiStatus(err) !== 404) {
+      toast.add({ title: apiErrorMessage(err, 'Could not delete this team.'), color: 'error', icon: 'i-mingcute:warning-line' })
+      return
+    }
+  }
+  savedTeams.value = savedTeams.value.filter(x => x.id !== t.id)
+  if (saved.value?.id === t.id) saved.value = null // the builder keeps its Pokémon as an unsaved team
+  toast.add({ title: 'Team deleted', icon: 'i-mingcute:check-circle-line', color: 'success' })
+}
+
+const askDelete = (t: SavedTeam) => ask({
+  title: `Delete “${t.name}”?`,
+  description: 'This removes the saved team for good. It can’t be undone.',
+  confirmLabel: 'Delete team',
+  color: 'error',
+  run: () => { void removeTeam(t) },
+})
 const warnOnUnload = (e: BeforeUnloadEvent) => { if (hasUnsaved.value) e.preventDefault() }
 onBeforeRouteLeave(() => !hasUnsaved.value || window.confirm('Your team has unsaved changes. Leave this page?'))
 onMounted(() => window.addEventListener('beforeunload', warnOnUnload))
@@ -140,21 +242,56 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnUnload))
     <div class="max-w-[1120px] mx-auto">
 
       <!-- header -->
-      <div>
+      <div class="mb-6">
         <div class="text-[12px] font-semibold tracking-[2px] text-[#024ad8] uppercase">Pokémon Team Builder</div>
         <h1 class="mt-1.5 text-[30px] font-bold text-[#15171c]">Team Builder</h1>
       </div>
-      <p class="mt-3 mb-6 text-[#5b6471] text-[14px] max-w-[680px] leading-relaxed">
-        Search for Pokémon and add them to your party (up to 6). Drag any row to reorder your battle lineup.
-        The analysis below flags the attacking types your whole team is most vulnerable to.
-      </p>
-
 
       <div class="grid grid-cols-1 lg:grid-cols-[360px_1fr] gap-6 items-start">
 
-        <!-- left: search -->
-        <div class="bg-white rounded-2xl p-5 shadow-[0_2px_8px_rgba(26,26,26,0.08)] lg:sticky lg:top-5">
-          <div class="text-[14px] font-bold text-[#15171c]">Search Pokémon</div>
+        <!-- left: search / my teams -->
+        <div class="bg-white rounded-2xl p-4 shadow-[0_2px_8px_rgba(26,26,26,0.08)] lg:sticky lg:top-5">
+          <div role="tablist" aria-label="Left panel" class="grid grid-cols-2 gap-1 rounded-[10px] bg-[#f1f3f7] p-1">
+            <button
+              v-for="tab in leftTabs"
+              :key="tab.value"
+              type="button"
+              role="tab"
+              :aria-selected="leftTab === tab.value"
+              class="flex h-9 items-center justify-center gap-1.5 rounded-lg text-[14px] font-semibold"
+              :class="leftTab === tab.value ? 'bg-white text-[#15171c] shadow-[0_1px_3px_rgba(26,26,26,0.12)]' : 'text-[#5b6471] hover:text-[#15171c]'"
+              @click="leftTab = tab.value"
+            >
+              {{ tab.label }}
+              <ClientOnly>
+                <span
+                  v-if="tab.value === 'teams' && auth.isLoggedIn"
+                  class="min-w-5 rounded-full bg-[#e2ebfb] px-1.5 py-px text-[12px] font-bold text-primary"
+                >{{ savedTeams.length }}</span>
+              </ClientOnly>
+            </button>
+          </div>
+
+          <!-- login state is browser-only, so the saved-team list renders after hydration -->
+          <ClientOnly v-if="leftTab === 'teams'">
+            <div class="mt-3.5">
+              <SavedTeamList
+                :teams="savedTeams"
+                :active-id="savedCopy?.id ?? null"
+                :logged-in="auth.isLoggedIn"
+                :loading="teamsLoading || !auth.ready"
+                :failed="teamsFailed"
+                :name-of="nameOf"
+                @select="selectTeam"
+                @remove="askDelete"
+                @create="newTeam"
+                @login="loginDialog.request('nav')"
+                @retry="loadTeams"
+              />
+            </div>
+          </ClientOnly>
+
+          <div v-else class="mt-3.5">
           <input
             v-model="query"
             placeholder="Name or number…"
@@ -187,12 +324,13 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnUnload))
 
             <div v-if="query.trim() && !dropdownResults.length" class="text-center text-[#aab2bf] text-[13px] py-7">No matches</div>
           </div>
+          </div>
         </div>
 
         <!-- right: team + analysis -->
         <div>
           <div class="flex items-center justify-between mb-3.5">
-            <h2 class="m-0 text-[18px] font-bold text-[#15171c]">My Team <span class="text-[#9aa3b0] font-semibold text-[14px]">· drag to reorder</span></h2>
+            <h2 class="m-0 text-[18px] font-bold text-[#15171c]">My Team</h2>
             <span class="font-bold text-[#024ad8] text-[15px]">{{ teamLabel }}</span>
           </div>
 
@@ -296,5 +434,14 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnOnUnload))
         </div>
       </div>
     </div>
+
+    <ConfirmDialog
+      v-model:open="confirmOpen"
+      :title="confirmBox.title"
+      :description="confirmBox.description"
+      :confirm-label="confirmBox.confirmLabel"
+      :color="confirmBox.color"
+      @confirm="confirmBox.run()"
+    />
   </div>
 </template>
